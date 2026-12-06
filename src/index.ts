@@ -1,4 +1,3 @@
-import { Type } from "typebox";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -16,6 +15,7 @@ import {
 } from "./lane-projection.ts";
 import {
   HANDOFF_ENTRY_TYPE,
+  HistoryReadParamsSchema,
   STATUS_KEY,
   TOOL_NAME_HISTORY_READ,
   WIDGET_KEY,
@@ -32,54 +32,6 @@ import {
   formatGreenStatusText,
   formatStatusCommandSummary,
 } from "./ui-feedback.ts";
-
-const HistoryReadParamsSchema = Type.Object({
-  entryId: Type.Optional(
-    Type.String({
-      description:
-        "Inspect a specific session entry by id (ignores view and pagination cursors).",
-    }),
-  ),
-  textOffset: Type.Optional(
-    Type.Integer({
-      minimum: 0,
-      description:
-        "Character offset when paging through a long entry selected by entryId.",
-    }),
-  ),
-  view: Type.Optional(
-    Type.Union([Type.Literal("messages"), Type.Literal("activity")], {
-      description:
-        'History filter: "messages" (default) for user/assistant/summary messages, or "activity" to include tool/bash executions.',
-    }),
-  ),
-  beforePosition: Type.Optional(
-    Type.Integer({
-      minimum: 0,
-      description: "Return entries strictly before this 0-based timeline position.",
-    }),
-  ),
-  afterPosition: Type.Optional(
-    Type.Integer({
-      minimum: 0,
-      description: "Return entries strictly after this 0-based timeline position.",
-    }),
-  ),
-  limit: Type.Optional(
-    Type.Integer({
-      minimum: 1,
-      maximum: 50,
-      description: "Maximum items to return per page (1-50, default 10).",
-    }),
-  ),
-  maxCharsPerItem: Type.Optional(
-    Type.Integer({
-      minimum: 200,
-      maximum: 20000,
-      description: "Maximum characters per returned item (200-20000, default 4000).",
-    }),
-  ),
-});
 
 interface BranchLaneState {
   runs: ConversationRun[];

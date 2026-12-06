@@ -43,7 +43,8 @@
     "typebox": "*"
   },
   "scripts": {
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
   },
   "devDependencies": {
     "@earendil-works/pi-agent-core": "^1.6.1",
