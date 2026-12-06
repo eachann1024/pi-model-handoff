@@ -1,6 +1,19 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type {
+  ContextEditEntry,
+  SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
+
+declare const ACTIVE_CONTEXT_BRAND: unique symbol;
+
+/**
+ * Active session entry after compaction slicing and `context_edit` resolution.
+ * Produced exclusively by `sliceActiveBranchAfterCompaction`.
+ */
+export type ActiveContextEntry = Exclude<SessionEntry, ContextEditEntry> & {
+  readonly [ACTIVE_CONTEXT_BRAND]: true;
+};
 
 export const HANDOFF_ENTRY_TYPE = "pi-model-handoff:record";
 export const STATUS_KEY = "pi-model-handoff";
@@ -134,7 +147,7 @@ export interface ConversationRun {
   ownerLane: LaneKey | null;
   delivered: boolean;
   hasError: boolean;
-  entries: SessionEntry[];
+  entries: ActiveContextEntry[];
   lastUsageInputTokens?: number;
 }
 

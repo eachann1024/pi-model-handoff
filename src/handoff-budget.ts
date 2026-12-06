@@ -10,10 +10,10 @@ import type {
 import type {
   BranchSummaryEntry,
   CompactionEntry,
-  SessionEntry,
   SessionMessageEntry,
 } from "@earendil-works/pi-coding-agent";
 import {
+  type ActiveContextEntry,
   type BudgetInput,
   type BudgetResult,
   BYTES_PER_TOKEN,
@@ -586,7 +586,7 @@ function appendMessageItems(
 }
 
 function appendNonMessageEntry(
-  entry: SessionEntry,
+  entry: ActiveContextEntry,
   runOrdinal: number,
   items: HistoricalItem[],
 ): void {
@@ -619,14 +619,14 @@ function appendNonMessageEntry(
 /** Deterministically extract historical items from runs and optional pre-run summaries without any LLM calls. */
 export function extractHistoricalItems(
   runs: readonly ConversationRun[],
-  preRunSummaries?: readonly SessionEntry[],
+  preRunSummaries?: readonly ActiveContextEntry[],
 ): HistoricalItem[] {
   const items: HistoricalItem[] = [];
   const toolResultsByCallId = new Map<
     string,
     { entry: SessionMessageEntry; msg: ToolResultMessage }
   >();
-  const registerToolResults = (entries: readonly SessionEntry[] | undefined): void => {
+  const registerToolResults = (entries: readonly ActiveContextEntry[] | undefined): void => {
     if (!Array.isArray(entries)) {
       return;
     }

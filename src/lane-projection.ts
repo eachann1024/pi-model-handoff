@@ -9,6 +9,7 @@ import type {
 import type {
   CompactionEntry,
   ContextEditEntry,
+  CustomMessageEntry,
   SessionEntry,
   SessionMessageEntry,
 } from "@earendil-works/pi-coding-agent";
@@ -23,6 +24,7 @@ import {
   HANDOFF_ENTRY_TYPE,
   isHandoffStrategy,
   MIN_DELTA_BUDGET_BYTES,
+  type ActiveContextEntry,
   type ConversationRun,
   type FrozenHandoffRecord,
   type HandoffPreview,
@@ -42,14 +44,56 @@ export function handoffRecordKey(
   return `${targetLane}::${anchorUserEntryId}`;
 }
 
+function applyContextEdit(
+  entry: Exclude<SessionEntry, ContextEditEntry>,
+  edit: ContextEditEntry | undefined,
+): ActiveContextEntry | null {
+  if (!edit) {
+    return entry as ActiveContextEntry;
+  }
+  const replacement = edit.replacement;
+  if (replacement === null) {
+    return entry.type === "custom" ? (entry as ActiveContextEntry) : null;
+  }
+  if (entry.type === "message") {
+    const message = entry.message;
+    if (
+      message &&
+      (message.role === "user" ||
+        message.role === "assistant" ||
+        message.role === "toolResult" ||
+        message.role === "custom")
+    ) {
+      const content =
+        (message.role === "assistant" || message.role === "toolResult") &&
+        typeof replacement.content === "string"
+          ? [{ type: "text" as const, text: replacement.content }]
+          : replacement.content;
+      return {
+        ...entry,
+        message: { ...message, content } as AgentMessage,
+      } as ActiveContextEntry;
+    }
+    return entry as ActiveContextEntry;
+  }
+  if (entry.type === "custom_message") {
+    return {
+      ...entry,
+      content: replacement.content as CustomMessageEntry["content"],
+    } as ActiveContextEntry;
+  }
+  return entry as ActiveContextEntry;
+}
+
 /**
  * Slice the session branch starting at the latest compaction checkpoint while
- * preserving any pre-compaction entries kept via `firstKeptEntryId` so the
- * resulting entry list aligns with Pi's `buildContextEntries`.
+ * preserving any pre-compaction entries kept via `firstKeptEntryId`, and apply
+ * all `context_edit` omissions and replacements once so downstream consumers
+ * match Pi's `buildSessionProjection`.
  */
 export function sliceActiveBranchAfterCompaction(
-  branch: SessionEntry[],
-): SessionEntry[] {
+  branch: readonly SessionEntry[],
+): ActiveContextEntry[] {
   let compactionIdx = -1;
   for (let i = branch.length - 1; i >= 0; i--) {
     if (branch[i].type === "compaction") {
@@ -57,52 +101,62 @@ export function sliceActiveBranchAfterCompaction(
       break;
     }
   }
+
+  let sliced: SessionEntry[];
   if (compactionIdx < 0) {
-    return branch.slice();
-  }
+    sliced = branch.slice();
+  } else {
+    const compaction = branch[compactionIdx] as CompactionEntry;
+    sliced = [compaction];
 
-  const compaction = branch[compactionIdx] as CompactionEntry;
-  const active: SessionEntry[] = [compaction];
+    if (compaction.firstKeptEntryId && compaction.firstKeptEntryId !== compaction.id) {
+      let foundFirstKept = false;
+      for (let i = 0; i < compactionIdx; i++) {
+        const entry = branch[i];
+        if (entry.id === compaction.firstKeptEntryId) {
+          foundFirstKept = true;
+        }
+        if (
+          foundFirstKept &&
+          entry.type !== "compaction" &&
+          !(entry.type === "message" && entry.message.role === "system")
+        ) {
+          sliced.push(entry);
+        }
+      }
+    }
 
-  if (compaction.firstKeptEntryId && compaction.firstKeptEntryId !== compaction.id) {
-    let foundFirstKept = false;
-    for (let i = 0; i < compactionIdx; i++) {
-      const entry = branch[i];
-      if (entry.id === compaction.firstKeptEntryId) {
-        foundFirstKept = true;
-      }
-      if (
-        foundFirstKept &&
-        entry.type !== "compaction" &&
-        !(entry.type === "message" && entry.message.role === "system")
-      ) {
-        active.push(entry);
-      }
+    for (let i = compactionIdx + 1; i < branch.length; i++) {
+      sliced.push(branch[i]);
     }
   }
 
-  for (let i = compactionIdx + 1; i < branch.length; i++) {
-    active.push(branch[i]);
+  const editsByTarget = new Map<string, ContextEditEntry>();
+  for (const entry of sliced) {
+    if (entry.type === "context_edit") {
+      editsByTarget.set(entry.targetId, entry);
+    }
+  }
+
+  const active: ActiveContextEntry[] = [];
+  for (const entry of sliced) {
+    if (entry.type === "context_edit") {
+      continue;
+    }
+    const resolved = applyContextEdit(entry, editsByTarget.get(entry.id));
+    if (resolved !== null) {
+      active.push(resolved);
+    }
   }
   return active;
 }
 
 function isUserMessageEntry(
-  entry: SessionEntry,
-): entry is SessionMessageEntry & { message: UserMessage } {
+  entry: ActiveContextEntry,
+): entry is Extract<ActiveContextEntry, { type: "message" }> & {
+  message: UserMessage;
+} {
   return entry.type === "message" && entry.message?.role === "user";
-}
-
-function collectContextEditsByTarget(
-  entries: readonly SessionEntry[],
-): Map<string, ContextEditEntry> {
-  const editsByTarget = new Map<string, ContextEditEntry>();
-  for (const entry of entries) {
-    if (entry.type === "context_edit") {
-      editsByTarget.set(entry.targetId, entry);
-    }
-  }
-  return editsByTarget;
 }
 
 function isValidAssistantMessage(msg: AssistantMessage): boolean {
@@ -130,10 +184,9 @@ function extractUsageInputTokens(msg: AssistantMessage): number | undefined {
  * current unfinished run without an assistant response belongs to `currentLane`.
  */
 export function segmentBranchIntoRuns(
-  activeEntries: SessionEntry[],
+  activeEntries: readonly ActiveContextEntry[],
   currentLane: LaneKey,
 ): ConversationRun[] {
-  const editsByTarget = collectContextEditsByTarget(activeEntries);
   const userIndices: number[] = [];
   for (let i = 0; i < activeEntries.length; i++) {
     if (isUserMessageEntry(activeEntries[i])) {
@@ -156,9 +209,6 @@ export function segmentBranchIntoRuns(
 
     for (const entry of entries) {
       if (entry.type !== "message" || entry.message?.role !== "assistant") {
-        continue;
-      }
-      if (editsByTarget.get(entry.id)?.replacement === null) {
         continue;
       }
       const assistant = entry.message as AssistantMessage;
@@ -248,7 +298,7 @@ function isFrozenHandoffRecord(value: unknown): value is FrozenHandoffRecord {
  * prompt-cache prefixes stable.
  */
 export function collectFrozenRecords(
-  activeEntries: SessionEntry[],
+  activeEntries: readonly ActiveContextEntry[],
   extraRecords?: ReadonlyMap<string, FrozenHandoffRecord>,
 ): Map<string, FrozenHandoffRecord> {
   const records = new Map<string, FrozenHandoffRecord>();
@@ -385,7 +435,7 @@ function estimateAgentMessageTokens(msg: AgentMessage): number {
 }
 
 function buildItemsWithOptionalPreRun(
-  activeEntries: SessionEntry[],
+  activeEntries: readonly ActiveContextEntry[],
   firstRunStart: number,
   targetRuns: ConversationRun[],
   includePreRun: boolean,
@@ -416,36 +466,12 @@ function estimateMessagesTokens(messages: readonly AgentMessage[]): number {
   return total;
 }
 
-function estimateSessionEntryTokens(
-  entry: SessionEntry,
-  editsByTarget: ReadonlyMap<string, ContextEditEntry>,
-): number {
+function estimateSessionEntryTokens(entry: ActiveContextEntry): number {
   if (!entry || typeof entry !== "object") {
     return 0;
   }
-  const edit = editsByTarget.get(entry.id);
-  if (edit?.replacement === null) {
-    return 0;
-  }
   if (entry.type === "message") {
-    const baseMsg = entry.message as AgentMessage;
-    if (edit?.replacement) {
-      const replacement = edit.replacement as {
-        content?: unknown;
-      };
-      if (
-        replacement.content !== undefined &&
-        (baseMsg.role === "user" ||
-          baseMsg.role === "assistant" ||
-          baseMsg.role === "toolResult" ||
-          baseMsg.role === "custom")
-      ) {
-        return estimateContentBlocksTokens(
-          replacement.content as UserMessage["content"],
-        );
-      }
-    }
-    return estimateAgentMessageTokens(baseMsg);
+    return estimateAgentMessageTokens(entry.message as AgentMessage);
   }
   if (entry.type === "custom_message") {
     if (entry.customType === HANDOFF_ENTRY_TYPE) {
@@ -463,18 +489,12 @@ function estimateSessionEntryTokens(
   return 0;
 }
 
-function runHasConversationOrToolActivity(
-  run: ConversationRun,
-  editsByTarget: ReadonlyMap<string, ContextEditEntry>,
-): boolean {
+function runHasConversationOrToolActivity(run: ConversationRun): boolean {
   if (run.delivered || run.hasError) {
     return true;
   }
   for (const entry of run.entries) {
     if (entry.type !== "message") {
-      continue;
-    }
-    if (editsByTarget.get(entry.id)?.replacement === null) {
       continue;
     }
     const msg = entry.message;
@@ -492,15 +512,14 @@ function runHasConversationOrToolActivity(
 }
 
 interface PreRunContextInfo {
-  entries: SessionEntry[];
+  entries: ActiveContextEntry[];
   hasContext: boolean;
   ownerLane: LaneKey | null;
 }
 
 function inspectPreRunContext(
-  activeEntries: SessionEntry[],
+  activeEntries: readonly ActiveContextEntry[],
   firstRunStart: number,
-  editsByTarget: ReadonlyMap<string, ContextEditEntry>,
 ): PreRunContextInfo {
   const entries = activeEntries.slice(0, firstRunStart);
   let hasContext = false;
@@ -524,9 +543,6 @@ function inspectPreRunContext(
       continue;
     }
     if (entry.type !== "message") {
-      continue;
-    }
-    if (editsByTarget.get(entry.id)?.replacement === null) {
       continue;
     }
     const msg = entry.message;
@@ -573,25 +589,18 @@ interface AlignedMessageSlice {
 }
 
 /**
- * Align `eventMessages` (which may have string or ContentBlock[] user contents,
- * context edits, or trailing unsaved messages) against branch `runs`.
+ * Align `eventMessages` (which may have string or ContentBlock[] user contents
+ * or trailing unsaved messages) against branch `runs`.
  */
 function alignEventMessagesToRuns(
   eventMessages: AgentMessage[],
-  activeEntries: SessionEntry[],
+  activeEntries: readonly ActiveContextEntry[],
   runs: ConversationRun[],
 ): {
   preRunMessages: AgentMessage[];
   slices: AlignedMessageSlice[];
   runIndexByOrdinal: Map<number, number>;
 } {
-  const editsByTarget = collectContextEditsByTarget(activeEntries);
-
-  const expectedRuns = runs.filter((run) => {
-    const edit = editsByTarget.get(run.userEntryId);
-    return !edit || edit.replacement !== null;
-  });
-
   const userMsgPositions: number[] = [];
   for (let i = 0; i < eventMessages.length; i++) {
     if (eventMessages[i]?.role === "user") {
@@ -608,14 +617,14 @@ function alignEventMessagesToRuns(
     userMsgPositions.length,
   ).fill(null);
 
-  if (userMsgPositions.length === expectedRuns.length) {
+  if (userMsgPositions.length === runs.length) {
     for (let i = 0; i < userMsgPositions.length; i++) {
-      matchedRunForUserMsg[i] = expectedRuns[i];
+      matchedRunForUserMsg[i] = runs[i];
     }
-  } else if (userMsgPositions.length > 0 && expectedRuns.length > 0) {
+  } else if (userMsgPositions.length > 0 && runs.length > 0) {
     // Monotonic DP alignment scored by timestamp + normalized user text match.
     const m = userMsgPositions.length;
-    const n = expectedRuns.length;
+    const n = runs.length;
 
     const msgMeta = userMsgPositions.map((pos) => {
       const userMsg = eventMessages[pos] as UserMessage;
@@ -625,18 +634,15 @@ function alignEventMessagesToRuns(
       };
     });
 
-    const runMeta = expectedRuns.map((run) => {
+    const runMeta = runs.map((run) => {
       const userEntry = activeEntries[run.startIndex] as SessionMessageEntry & {
         message: UserMessage;
       };
-      const edit = editsByTarget.get(run.userEntryId);
-      const effectiveContent =
-        edit?.replacement && typeof edit.replacement.content !== "undefined"
-          ? (edit.replacement.content as UserMessage["content"])
-          : userEntry.message?.content;
       return {
         timestamp: userEntry.message.timestamp,
-        text: normalizeText(extractUserContentSummary(effectiveContent).text),
+        text: normalizeText(
+          extractUserContentSummary(userEntry.message?.content).text,
+        ),
       };
     });
 
@@ -678,7 +684,7 @@ function alignEventMessagesToRuns(
     let j = 0;
     while (i < m && j < n) {
       if (choice[i][j] === 1) {
-        matchedRunForUserMsg[i] = expectedRuns[j];
+        matchedRunForUserMsg[i] = runs[j];
         i += 1;
         j += 1;
       } else if (choice[i][j] === 2) {
@@ -986,8 +992,7 @@ function estimateNativePrefixTokens(
 
 function estimateNativePrefixTokensFromBranch(
   runs: ConversationRun[],
-  preRunEntries: SessionEntry[],
-  editsByTarget: ReadonlyMap<string, ContextEditEntry>,
+  preRunEntries: readonly ActiveContextEntry[],
   omittedOrdinals: Set<number>,
   recordByRunOrdinal: Map<number, FrozenHandoffRecord>,
   upToOrdinal: number,
@@ -1018,14 +1023,14 @@ function estimateNativePrefixTokensFromBranch(
     estimateFromIdx = lastUsageIdx + 1;
   } else if (!omitPreRunMessages) {
     for (const entry of preRunEntries) {
-      total += estimateSessionEntryTokens(entry, editsByTarget);
+      total += estimateSessionEntryTokens(entry);
     }
   }
 
   for (let i = estimateFromIdx; i < keptPrefixRuns.length; i++) {
     const run = keptPrefixRuns[i];
     for (const entry of run.entries) {
-      total += estimateSessionEntryTokens(entry, editsByTarget);
+      total += estimateSessionEntryTokens(entry);
     }
     const rec = recordByRunOrdinal.get(run.ordinal);
     if (rec) {
@@ -1037,7 +1042,7 @@ function estimateNativePrefixTokensFromBranch(
 }
 
 function createHandoffRecord(params: {
-  activeEntries: SessionEntry[];
+  activeEntries: readonly ActiveContextEntry[];
   firstRunStart: number;
   coveredRuns: ConversationRun[];
   strategy: HandoffStrategy;
@@ -1112,11 +1117,10 @@ interface HandoffPlanOutput {
 }
 
 function planLaneHandoff(params: {
-  activeEntries: SessionEntry[];
+  activeEntries: readonly ActiveContextEntry[];
   firstRunStart: number;
   runs: ConversationRun[];
   priorRuns: ConversationRun[];
-  editsByTarget: ReadonlyMap<string, ContextEditEntry>;
   preRunInfo: PreRunContextInfo;
   targetLane: LaneKey;
   modelContextWindow?: number;
@@ -1139,7 +1143,6 @@ function planLaneHandoff(params: {
     firstRunStart,
     runs,
     priorRuns,
-    editsByTarget,
     preRunInfo,
     targetLane,
     modelContextWindow,
@@ -1163,7 +1166,7 @@ function planLaneHandoff(params: {
       const candidate = priorRuns[i];
       if (
         candidate.ownerLane !== null &&
-        runHasConversationOrToolActivity(candidate, editsByTarget)
+        runHasConversationOrToolActivity(candidate)
       ) {
         lastPriorLaneRun = candidate;
         break;
@@ -1335,13 +1338,8 @@ export function projectMessagesForLane(
     return buildPassThroughResult();
   }
 
-  const editsByTarget = collectContextEditsByTarget(activeEntries);
   const firstRunStart = runs[0]?.startIndex ?? activeEntries.length;
-  const preRunInfo = inspectPreRunContext(
-    activeEntries,
-    firstRunStart,
-    editsByTarget,
-  );
+  const preRunInfo = inspectPreRunContext(activeEntries, firstRunStart);
   const frozenRecords = collectFrozenRecords(activeEntries, input.extraRecords);
   const anchorRun = runs[runs.length - 1];
   const priorRuns = runs.slice(0, runs.length - 1);
@@ -1352,12 +1350,12 @@ export function projectMessagesForLane(
     preRunInfo.ownerLane !== input.targetLane;
   const hasForeignInPrior = priorRuns.some(
     (run) =>
-      runHasConversationOrToolActivity(run, editsByTarget) &&
+      runHasConversationOrToolActivity(run) &&
       run.ownerLane !== null &&
       run.ownerLane !== input.targetLane,
   );
   const hasForeignInAnchor =
-    runHasConversationOrToolActivity(anchorRun, editsByTarget) &&
+    runHasConversationOrToolActivity(anchorRun) &&
     anchorRun.ownerLane !== null &&
     anchorRun.ownerLane !== input.targetLane;
   const hasFrozenForTarget = runs.some((run) =>
@@ -1395,7 +1393,6 @@ export function projectMessagesForLane(
     firstRunStart,
     runs,
     priorRuns,
-    editsByTarget,
     preRunInfo,
     targetLane: input.targetLane,
     modelContextWindow: input.modelContextWindow,
@@ -1501,13 +1498,12 @@ export function previewHandoffForLane(
   const activeEntries = sliceActiveBranchAfterCompaction(input.branch);
   const runs = segmentBranchIntoRuns(activeEntries, input.targetLane);
   const totalRuns = runs.length;
-  const editsByTarget = collectContextEditsByTarget(activeEntries);
   const contextWindow = normalizeContextWindow(input.modelContextWindow);
 
   const estimateUnmodifiedTokens = (): number => {
     let total = 0;
     for (const entry of activeEntries) {
-      total += estimateSessionEntryTokens(entry, editsByTarget);
+      total += estimateSessionEntryTokens(entry);
     }
     return total;
   };
@@ -1535,11 +1531,7 @@ export function previewHandoffForLane(
   }
 
   const firstRunStart = runs[0]?.startIndex ?? activeEntries.length;
-  const preRunInfo = inspectPreRunContext(
-    activeEntries,
-    firstRunStart,
-    editsByTarget,
-  );
+  const preRunInfo = inspectPreRunContext(activeEntries, firstRunStart);
   const frozenRecords = collectFrozenRecords(activeEntries, input.extraRecords);
 
   if (totalRuns === 0 && (!preRunInfo.hasContext || preRunInfo.ownerLane === null || preRunInfo.ownerLane === input.targetLane)) {
@@ -1569,7 +1561,7 @@ export function previewHandoffForLane(
     lastRun !== null &&
     !lastRun.delivered &&
     !lastRun.hasError &&
-    !runHasConversationOrToolActivity(lastRun, editsByTarget);
+    !runHasConversationOrToolActivity(lastRun);
 
   const priorRuns = lastRunIsPendingAnchor ? runs.slice(0, -1) : runs;
   const anchorOrdinal = lastRunIsPendingAnchor
@@ -1584,12 +1576,7 @@ export function previewHandoffForLane(
     const userEntry = activeEntries[lastRun.startIndex] as SessionMessageEntry & {
       message: UserMessage;
     };
-    const edit = editsByTarget.get(lastRun.userEntryId);
-    const effectiveContent =
-      edit?.replacement && typeof edit.replacement.content !== "undefined"
-        ? (edit.replacement.content as UserMessage["content"])
-        : userEntry.message?.content;
-    anchorSummary = extractUserContentSummary(effectiveContent);
+    anchorSummary = extractUserContentSummary(userEntry.message?.content);
   }
 
   const { newRecord, fallbackResetNoRecord, attemptedFromLane, plan } =
@@ -1598,7 +1585,6 @@ export function previewHandoffForLane(
       firstRunStart,
       runs,
       priorRuns,
-      editsByTarget,
       preRunInfo,
       targetLane: input.targetLane,
       modelContextWindow: input.modelContextWindow,
@@ -1611,7 +1597,6 @@ export function previewHandoffForLane(
         estimateNativePrefixTokensFromBranch(
           runs,
           preRunInfo.entries,
-          editsByTarget,
           prefixPlan.omittedOrdinals,
           prefixPlan.recordByRunOrdinal,
           upToOrdinal,
@@ -1622,7 +1607,7 @@ export function previewHandoffForLane(
   let projectedContextTokens = 0;
   if (!plan.omitPreRunMessages) {
     for (const entry of preRunInfo.entries) {
-      projectedContextTokens += estimateSessionEntryTokens(entry, editsByTarget);
+      projectedContextTokens += estimateSessionEntryTokens(entry);
     }
   }
 
@@ -1633,7 +1618,7 @@ export function previewHandoffForLane(
     }
     keptNativeRuns += 1;
     for (const entry of run.entries) {
-      projectedContextTokens += estimateSessionEntryTokens(entry, editsByTarget);
+      projectedContextTokens += estimateSessionEntryTokens(entry);
     }
     const rec = plan.recordByRunOrdinal.get(run.ordinal);
     if (rec) {
