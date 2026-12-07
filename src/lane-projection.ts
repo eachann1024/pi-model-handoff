@@ -21,6 +21,7 @@ import {
 } from "./handoff-budget.ts";
 import {
   HANDOFF_ENTRY_TYPE,
+  isHandoffStrategy,
   MIN_DELTA_BUDGET_BYTES,
   type ConversationRun,
   type FrozenHandoffRecord,
@@ -237,8 +238,7 @@ function isFrozenHandoffRecord(value: unknown): value is FrozenHandoffRecord {
     typeof candidate.targetLane === "string" &&
     typeof candidate.anchorUserEntryId === "string" &&
     typeof candidate.renderedText === "string" &&
-    (candidate.strategy === "full_thread_summary" ||
-      candidate.strategy === "delta_since_target_last_seen")
+    isHandoffStrategy(candidate.strategy)
   );
 }
 

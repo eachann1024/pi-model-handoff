@@ -16,8 +16,10 @@ import type {
 import {
   type BudgetInput,
   type BudgetResult,
+  BYTES_PER_TOKEN,
   type ConversationRun,
   DEFAULT_HANDOFF_TOKEN_CAP,
+  HANDOFF_BYTE_CAP,
   HANDOFF_ENTRY_TYPE,
   type HistoricalItem,
   type LaneKey,
@@ -27,6 +29,7 @@ import {
   type SelectAndRenderHandoffInput,
   type SelectionResult,
   SYSTEM_OVERHEAD_RESERVE_TOKENS,
+  THREAD_HISTORY_READ_LIMITS,
   TOOL_NAME_HISTORY_READ,
 } from "./types.ts";
 
@@ -76,7 +79,7 @@ export function estimateTextTokens(text: string): number {
   if (typeof text !== "string" || text.length === 0) {
     return 0;
   }
-  return Math.ceil(Buffer.byteLength(text, "utf8") / 4);
+  return Math.ceil(Buffer.byteLength(text, "utf8") / BYTES_PER_TOKEN);
 }
 
 /** Compute the handoff byte budget and context reserve. */
@@ -137,8 +140,11 @@ export function computeHandoffBudget(input: BudgetInput): BudgetResult {
       systemOverheadTokens,
   );
   const budgetTokens = Math.max(0, Math.min(tokenCap, availableTokens));
-  const maxBudgetBytes = Math.min(tokenCap * 4, MAX_HANDOFF_TOKEN_CAP * 4);
-  const budgetBytes = Math.min(budgetTokens * 4, maxBudgetBytes);
+  const maxBudgetBytes = Math.min(
+    tokenCap * BYTES_PER_TOKEN,
+    HANDOFF_BYTE_CAP,
+  );
+  const budgetBytes = Math.min(budgetTokens * BYTES_PER_TOKEN, maxBudgetBytes);
 
   return {
     budgetBytes,
@@ -755,7 +761,7 @@ function buildHeaderText(
     `strategy: ${input.strategy} (${laneFlow})${resetNote}`,
     `covered_runs: ${input.coveredRunFrom}..${input.coveredRunTo} | items: ${selectedCount}/${items.length} (entries: ${entryRange})`,
     "Notice: Attached files and native tool/reasoning state are not replayed.",
-    `To inspect omitted or truncated entries, call ${TOOL_NAME_HISTORY_READ}({ entryId, maxCharsPerItem: 4000 }).`,
+    `To inspect omitted or truncated entries, call ${TOOL_NAME_HISTORY_READ}({ entryId, maxCharsPerItem: ${THREAD_HISTORY_READ_LIMITS.maxCharsPerItem.default} }).`,
   ].join("\n");
 }
 
@@ -886,7 +892,7 @@ export function selectAndRenderHandoff(
     : 0;
   const budgetBytes = Math.max(
     0,
-    Math.min(MAX_HANDOFF_TOKEN_CAP * 4, rawBudgetBytes),
+    Math.min(HANDOFF_BYTE_CAP, rawBudgetBytes),
   );
   const orderedItems = [...input.items].sort((a, b) => a.position - b.position);
 
@@ -928,7 +934,7 @@ export function selectAndRenderHandoff(
       return;
     }
     const item = orderedItems[idx];
-    const separatorBytes = selectedIndexSet.size > 0 ? 2 : 0; // "\n\n"
+    const separatorBytes = selectedIndexSet.size > 0 ? 2 : 0;
     const formatted = formatHistoricalItem(item);
     const fullBytes = Buffer.byteLength(formatted, "utf8");
 
@@ -943,7 +949,7 @@ export function selectAndRenderHandoff(
       const availableForBlock = itemBudgetBytes - usedItemBytes - separatorBytes;
       if (availableForBlock >= MIN_ANCHOR_TRUNCATE_BYTES) {
         const prefix = `### [run ${item.runOrdinal} | ${item.kind} | id: ${item.entryId}]${item.title ? ` (${item.title})` : ""}\n`;
-        const suffix = `\n... [truncated; call ${TOOL_NAME_HISTORY_READ}({ entryId: "${item.entryId}", maxCharsPerItem: 4000 })]`;
+        const suffix = `\n... [truncated; call ${TOOL_NAME_HISTORY_READ}({ entryId: "${item.entryId}", maxCharsPerItem: ${THREAD_HISTORY_READ_LIMITS.maxCharsPerItem.default} })]`;
         const overheadBytes =
           Buffer.byteLength(prefix, "utf8") + Buffer.byteLength(suffix, "utf8");
         const bodyBudget = availableForBlock - overheadBytes;
@@ -960,20 +966,17 @@ export function selectAndRenderHandoff(
     }
   };
 
-  // Priority phase 1: last user -> last assistant -> first user
   const anchorIndices = findAnchorIndices(orderedItems);
   for (const idx of anchorIndices) {
     tryAddItem(idx, true);
   }
 
-  // Priority phase 2: reverse backfill
   for (let i = orderedItems.length - 1; i >= 0; i--) {
     if (!selectedIndexSet.has(i)) {
       tryAddItem(i, false);
     }
   }
 
-  // Chronological order output
   const selectedIndices = Array.from(selectedIndexSet).sort((a, b) => a - b);
 
   const buildResultForSelection = (indices: number[]): SelectionResult => {

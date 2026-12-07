@@ -7,6 +7,8 @@ import type {
   SessionMessageEntry,
 } from "@earendil-works/pi-coding-agent";
 import {
+  DEFAULT_THREAD_HISTORY_VIEW,
+  THREAD_HISTORY_READ_LIMITS,
   THREAD_READ_RESULT_MAX_BYTES,
   type ThreadHistoryReadItem,
   type ThreadHistoryReadParams,
@@ -17,14 +19,6 @@ type UserMessage = Extract<AgentMessage, { role: "user" }>;
 type AssistantMessage = Extract<AgentMessage, { role: "assistant" }>;
 type ToolResultMessage = Extract<AgentMessage, { role: "toolResult" }>;
 type BashExecutionMessage = Extract<AgentMessage, { role: "bashExecution" }>;
-
-const DEFAULT_LIMIT = 10;
-const MIN_LIMIT = 1;
-const MAX_LIMIT = 50;
-
-const DEFAULT_MAX_CHARS_PER_ITEM = 4_000;
-const MIN_MAX_CHARS_PER_ITEM = 200;
-const MAX_MAX_CHARS_PER_ITEM = 20_000;
 
 const MESSAGE_VIEW_TYPES = new Set<string>([
   "user_message",
@@ -570,9 +564,9 @@ export function readBranchHistory(
   const totalItems = timeline.length;
   const maxCharsPerItem = clampInteger(
     params.maxCharsPerItem,
-    DEFAULT_MAX_CHARS_PER_ITEM,
-    MIN_MAX_CHARS_PER_ITEM,
-    MAX_MAX_CHARS_PER_ITEM,
+    THREAD_HISTORY_READ_LIMITS.maxCharsPerItem.default,
+    THREAD_HISTORY_READ_LIMITS.maxCharsPerItem.min,
+    THREAD_HISTORY_READ_LIMITS.maxCharsPerItem.max,
   );
 
   if (typeof params.entryId === "string" && params.entryId.length > 0) {
@@ -585,13 +579,19 @@ export function readBranchHistory(
     return enforceByteLimit(totalItems, timeline, [sliced], "entry");
   }
 
-  const view = params.view === "activity" ? "activity" : "messages";
+  const view =
+    params.view === "activity" ? "activity" : DEFAULT_THREAD_HISTORY_VIEW;
   const filtered =
     view === "activity"
       ? timeline
       : timeline.filter((entry) => MESSAGE_VIEW_TYPES.has(entry.type));
 
-  const limit = clampInteger(params.limit, DEFAULT_LIMIT, MIN_LIMIT, MAX_LIMIT);
+  const limit = clampInteger(
+    params.limit,
+    THREAD_HISTORY_READ_LIMITS.limit.default,
+    THREAD_HISTORY_READ_LIMITS.limit.min,
+    THREAD_HISTORY_READ_LIMITS.limit.max,
+  );
   const hasAfter =
     params.afterPosition !== undefined && Number.isFinite(params.afterPosition);
   const hasBefore =

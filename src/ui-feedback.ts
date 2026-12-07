@@ -1,10 +1,11 @@
 import type { EntryRenderer, Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, Text, type TUI } from "@earendil-works/pi-tui";
-import type {
-  FrozenHandoffRecord,
-  HandoffPreview,
-  HandoffStrategy,
-  LaneKey,
+import {
+  isHandoffStrategy,
+  type FrozenHandoffRecord,
+  type HandoffPreview,
+  type HandoffStrategy,
+  type LaneKey,
 } from "./types.ts";
 
 function colorize(
@@ -200,11 +201,9 @@ export function createHandoffEntryRenderer(): EntryRenderer<FrozenHandoffRecord>
       typeof record.targetLane === "string" ? record.targetLane : "";
     const fromLane =
       typeof record.fromLane === "string" ? record.fromLane : null;
-    const strategy =
-      record.strategy === "delta_since_target_last_seen" ||
-      record.strategy === "full_thread_summary"
-        ? record.strategy
-        : null;
+    const strategy = isHandoffStrategy(record.strategy)
+      ? record.strategy
+      : null;
     const summaryTokens =
       typeof record.estimatedTokens === "number" &&
       Number.isFinite(record.estimatedTokens)
